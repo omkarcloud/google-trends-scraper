@@ -2,10 +2,10 @@
 for Google's positional arrays, Trends dates, links and in-memory paging.
 Self-contained (no imports from other scraper packages) so the module also
 runs on its own, outside the scrapers service."""
-import html as htmllib
 import re
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
+from scraper_utils.text import plain as clean_text
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
@@ -22,14 +22,6 @@ def at(seq, *path, default=None):
         if cur is None:
             return default
     return cur
-
-
-def clean_text(value):
-    """Strip tags, unescape entities and collapse whitespace; '' -> None."""
-    if value is None:
-        return None
-    text = _WS_RE.sub(" ", htmllib.unescape(_TAG_RE.sub("", str(value)))).strip()
-    return text or None
 
 
 def to_int(value):

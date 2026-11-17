@@ -14,7 +14,9 @@ Upstreams
     GET  trends.withgoogle.com/[<lang>/]year-in-search/<year>/[<cc>/]
          (trends.google.com/trends/yis/... redirects there) — server HTML.
 
-  EXPLORE (need an NID cookie + an IP that is not captcha'd)
+  EXPLORE (need an NID cookie + an IP that is not captcha'd; since 2026-11-11
+  through the shared gateway exit, a fresh gateway address per request, with the
+  residential exit behind it — the numbers are in config.py)
     GET  /trends/api/explore?hl&tz&req={comparisonItem, category, property}
            -> widgets, each with a `request` and a `token` bound to it
     GET  /trends/api/widgetdata/multiline|multirange|comparedgeo|relatedsearches
@@ -22,13 +24,21 @@ Upstreams
     GET  /trends/api/autocomplete/<query>?hl
     GET  /trends/api/explore/pickers/geo|category?hl
     Every body starts with the `)]}'` anti-XSSI prefix. The FIRST call of a
-    cookie-less session answers 429 and sets NID; the retry then passes. A
-    429 on a session that already holds NID is Google's /sorry captcha for
-    that IP — the session moves to a fresh residential exit.
+    cookie-less session answers 429 and sets NID; the retry then passes
+    (through the gateway too: the NID one gateway address was given is honoured
+    from the next ones). A 429 on a session that already holds NID is
+    Google's /sorry captcha for that IP — the session moves one step down
+    (the gateway -> a fresh residential exit).
 
-Escalation per call (config.GOOGLE_TRENDS_*): the thread's curl session ->
-a fresh exit after every block -> after GOOGLE_TRENDS_MAX_ATTEMPTS blocked
-attempts, one headful patchright Chrome on a fresh exit replays the call as
+Escalation per call (config.GOOGLE_TRENDS_*): the thread's session -> after
+a block the thread moves one step down its kind's exits
+(config.google_trends_exits: open = own IP -> the gateway exit ->
+residential; explore = the gateway exit -> residential) for
+GOOGLE_TRENDS_DIRECT_COOLDOWN seconds, a fresh exit after every block on
+the last step; a call the gateway keeps failing without a refusal (the
+gateway's own errors) makes its last attempt on the residential exit ->
+after GOOGLE_TRENDS_MAX_ATTEMPTS blocked attempts, one headful patchright
+Chrome on a fresh residential exit (never the gateway) replays the call as
 an in-page fetch from trends.google.com.
 
 Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
@@ -38,20 +48,26 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   TrendsNotFound       unknown geo / year / no data                -> 404
 """
 import json
+import fastjson
 import os
+import re
 import sys
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import browser_client  # noqa: E402
 import config  # noqa: E402
+import egress  # noqa: E402
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError  # noqa: E402
+from scraper_utils import debug, fanout
 
 SITE = "https://trends.google.com"
+SITE_KEY = "google-trends"           # recipe name on the browser box
 YIS_SITE = "https://trends.withgoogle.com"
 BATCH_PATH = "/_/TrendsUi/data/batchexecute"
 IMPERSONATE = "chrome"
@@ -62,7 +78,7 @@ FANOUT_WORKERS = 4
 
 PAGE_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
+    "accept-language": egress.site_accept_language("google-trends"),
     "sec-fetch-dest": "document",
     "sec-fetch-mode": "navigate",
     "sec-fetch-site": "none",
@@ -70,7 +86,7 @@ PAGE_HEADERS = {
 }
 API_HEADERS = {
     "accept": "application/json, text/plain, */*",
-    "accept-language": "en-US,en;q=0.9",
+    "accept-language": egress.site_accept_language("google-trends"),
     "referer": f"{SITE}/trends/explore",
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
@@ -78,7 +94,7 @@ API_HEADERS = {
 }
 BATCH_HEADERS = {
     "accept": "*/*",
-    "accept-language": "en-US,en;q=0.9",
+    "accept-language": egress.site_accept_language("google-trends"),
     "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
     "origin": SITE,
     "referer": f"{SITE}/trending",
@@ -107,24 +123,20 @@ class TrendsNotFound(NotFound):
 
 def dump_debug(name, text):
     """Write a raw body to $GOOGLE_TRENDS_DEBUG_DIR/<name>.txt."""
-    dbg = os.environ.get("GOOGLE_TRENDS_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text if isinstance(text, str) else repr(text))
-        except OSError:
-            pass
+    debug.dump("GOOGLE_TRENDS_DEBUG_DIR", name, text, render=repr)
 
 
 # ---- curl sessions ---------------------------------------------------------------------------
-# One curl session per worker thread and kind (a curl handle must not be
-# shared across threads):
-#   "open"     direct (or GOOGLE_TRENDS_OPEN_PROXY_COUNTRY); after a block the
-#              thread moves to the fallback exit for GOOGLE_TRENDS_DIRECT_COOLDOWN
-#   "explore"  one sticky residential exit, rotated after
-#              GOOGLE_TRENDS_EXPLORE_CALLS_PER_EXIT calls or on any block; the
-#              session keeps the NID cookie the explore API needs
+# One session per worker thread and kind (a curl handle must not be shared
+# across threads; egress.new_session: curl_cffi, or the gateway exit's
+# look-alike). Each kind walks its own exits (config.google_trends_exits):
+#   "open"     the server's own IP; after a block the thread moves down to
+#              the gateway exit, then a residential exit, for
+#              GOOGLE_TRENDS_DIRECT_COOLDOWN seconds
+#   "explore"  the gateway exit; after a block a sticky residential exit for
+#              the cooldown. Any explore session is rebuilt after
+#              GOOGLE_TRENDS_EXPLORE_CALLS_PER_EXIT calls or on any block; it
+#              keeps the NID cookie the explore API needs
 _local = threading.local()
 
 
@@ -136,33 +148,52 @@ def _sessions():
 
 
 def _new_session(proxy):
-    from curl_cffi import requests as curl_requests
-    sess = curl_requests.Session(impersonate=IMPERSONATE)
-    if proxy:
-        sess.proxies = {"http": proxy, "https": proxy}
-    return sess
+    return egress.new_session(proxy, impersonate=IMPERSONATE)     # None, a proxy URL, or the gateway exit ("gateway")
+
+
+def _cooldowns():
+    """{kind: (step, until)}: the step a blocked kind rides and until when."""
+    store = getattr(_local, "cooldowns", None)
+    if store is None:
+        store = _local.cooldowns = {}
+    return store
+
+
+def _gateway_step(kind, step):
+    """True when step `step` of the kind's exits is the gateway exit with
+    another exit configured behind it."""
+    exits = config.google_trends_exits(kind)
+    return step + 1 < len(exits) and bool(config.gateway_exit(exits[step]))
+
+
+def _step(kind):
+    """The index in config.google_trends_exits(kind) this thread's `kind`
+    session rides now: 0, or the step a block moved it to while that
+    cooldown runs; one step past the gateway for the last attempt of a call
+    the gateway keeps failing (_retry_fresh)."""
+    step, until = _cooldowns().get(kind, (0, 0))
+    if until <= time.time():
+        step = 0
+    if getattr(_local, "past_gateway", None) == kind and _gateway_step(kind, step):
+        step += 1
+    return step
 
 
 def _session(kind):
     store = _sessions()
     entry = store.get(kind)
-    if kind == "open":
-        via_fallback = getattr(_local, "open_fallback_until", 0) > time.time()
-        if entry is not None and entry["fallback"] != via_fallback:
-            _drop_session(kind)
-            entry = None
-        if entry is None:
-            proxy = config.google_trends_open_proxy() or (
-                config.google_trends_fallback_proxy() if via_fallback else None)
-            entry = store[kind] = {"session": _new_session(proxy), "used": 0, "fallback": via_fallback}
-    else:
+    step = _step(kind)
+    if entry is not None and entry["step"] != step:
+        _drop_session(kind)
+        entry = None
+    if kind != "open":
         budget = max(1, int(config.GOOGLE_TRENDS_EXPLORE_CALLS_PER_EXIT or 1))
         if entry is not None and entry["used"] >= budget:
             _drop_session(kind)
             entry = None
-        if entry is None:
-            entry = store[kind] = {"session": _new_session(config.google_trends_explore_proxy()), "used": 0,
-                                   "fallback": False}
+    if entry is None:
+        entry = store[kind] = {"session": _new_session(config.google_trends_exit_proxy(kind, step)), "used": 0,
+                               "step": step}
     entry["used"] += 1
     return entry["session"]
 
@@ -177,10 +208,34 @@ def _drop_session(kind):
 
 
 def _on_blocked(kind):
-    """The current exit was refused: open sessions move to the fallback exit
-    for a while, explore sessions to a fresh sticky exit."""
-    if kind == "open" and config.google_trends_fallback_proxy() is not None:
-        _local.open_fallback_until = time.time() + config.GOOGLE_TRENDS_DIRECT_COOLDOWN
+    """The current exit was refused: the kind's sessions move one step down
+    its exits for a while (open: own IP -> the gateway exit -> residential;
+    explore: the gateway exit -> residential); on the last step, or with no
+    step behind, just a fresh session (a fresh sticky exit)."""
+    exits = config.google_trends_exits(kind)
+    if getattr(_local, "past_gateway", None) == kind:
+        # the refused exit was the one borrowed behind the gateway for this
+        # call's last attempt (_retry_fresh): no verdict on the gateway, the
+        # kind keeps its own step and cooldown
+        _drop_session(kind)
+        return
+    step = min(_step(kind) + 1, len(exits) - 1)
+    if step:
+        if any(config.gateway_exit(e) for e in exits):     # how often each step is refused is the number to watch
+            print(f"google-trends: {kind} exit refused, thread on step {step} ({exits[step]}) "
+                  f"for {config.GOOGLE_TRENDS_DIRECT_COOLDOWN} s")
+        _cooldowns()[kind] = (step, time.time() + config.GOOGLE_TRENDS_DIRECT_COOLDOWN)
+    _drop_session(kind)
+
+
+def _retry_fresh(kind, attempt, attempts):
+    """A transport failure / 5xx, not a refusal: the retry rides a fresh
+    session. While the kind is on the gateway exit the LAST attempt of the
+    call rides the exit behind it (residential), for that call only: the
+    gateway's own errors (its throttle, its 29 s timeout) are no verdict on
+    the exit, so they must not park the thread on the paid proxy."""
+    if attempt + 1 == attempts and _gateway_step(kind, _step(kind)):
+        _local.past_gateway = kind
     _drop_session(kind)
 
 
@@ -225,78 +280,108 @@ def _curl(method, url, kind, label, headers, timeout, body=None):
     return _classify(status, final, text, label)
 
 
-# ---- browser fallback ------------------------------------------------------------------------
+# ---- browser fallback (on the browser box) ---------------------------------------------------
 
-class _Browser:
-    """One headful patchright Chrome parked on trends.google.com (fresh
-    fallback exit), opened on demand, reused while busy and closed after
-    GOOGLE_TRENDS_BROWSER_IDLE_SECONDS. Calls run as in-page fetches, so
-    they carry the page's own cookies and TLS."""
+# One sticky US residential exit for the box's parked trends.google.com page; the
+# token-less calls replay as in-page fetches there (recipes/google_trends.py).
+# A refusal (403/429/sorry) burns the exit: the box closes that browser and
+# the next fallback call starts on a fresh one. Chrome left GKE 2026-10-22.
+# Sticky residential exits per parked box browser (browser_client.ExitPool:
+# the box keys its browser by the proxy URL; rotate only the exit a call
+# failed on). INPAGE_BROWSER_SLOTS browsers per geo are the share; the pool
+# offers share x BROWSER_BURST_FACTOR candidates and the box picks an idle
+# one or opens another while it has headroom (2026-11-04).
+class _GeoExits(browser_client.ExitPool):
+    """One sticky-exit family per request geo (the pool key): a geo=DE call
+    rides a German exit, so the box browser announces de-DE and a Berlin
+    clock (owner decision 2026-10-29); "" = the configured default."""
+    def _mint_for(self, key):
+        return config.google_trends_fallback_proxy(key or None)
 
-    HOME = f"{SITE}/trends/explore?q=google&hl=en-US"
 
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.driver = None
-        self.last_used = 0.0
-        self.closer = None
+_EXITS = _GeoExits(SITE_KEY, lambda: config.google_trends_fallback_proxy(),
+                   size=lambda: config.INPAGE_BROWSER_SLOTS, burst=True)
+# `"geo":"XX"` as it appears in a request, also JSON-escaped (\"geo\":\"XX\")
+# inside a batchexecute f.req string.
+_GEO_RE = re.compile(r'\\?"geo\\?"\s*:\s*\\?"([A-Za-z]{2})(?:-[A-Za-z0-9-]+)?\\?"')
+# trending.py: the position of the geo in the args of the batchexecute rpcs
+_BATCH_GEO_ARG = {"i0OFE": 2, "wAgrOe": 0}
 
-    def _open(self):
-        from chrome_manager import create_scope
-        from patchright_driver import PatchrightDriver
-        with create_scope():
-            driver = PatchrightDriver(proxy_url=config.google_trends_fallback_proxy(), headless=False)
+
+def _geo_in(value):
+    """The first geo named inside a decoded request: a `"geo": "DE"` (the
+    explore req) or a `"geo": {"country": "DE"}` (a widgetdata req), at
+    any depth; "" when none."""
+    if isinstance(value, dict):
+        geo = value.get("geo")
+        if isinstance(geo, dict):
+            geo = geo.get("country")
+        if isinstance(geo, str) and geo:
+            return geo
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            geo = _geo_in(item)
+            if geo:
+                return geo
+    return ""
+
+
+def _batch_geo(body):
+    """The geo of a batchexecute body (f.req=[[[rpcid, "<json args>", …], …]]):
+    the rpc's known geo position (_BATCH_GEO_ARG), else a geo named inside
+    its args; "" when none."""
+    try:
+        f_req = fastjson.loads((parse_qs(body).get("f.req") or [""])[0] or "null")
+        for rpc in (f_req or [[]])[0] or []:
+            args = fastjson.loads(rpc[1] or "null")
+            pos = _BATCH_GEO_ARG.get(rpc[0])
+            geo = args[pos] if pos is not None and isinstance(args, list) and len(args) > pos else None
+            geo = geo if isinstance(geo, str) and geo else _geo_in(args)
+            if geo:
+                return geo
+    except Exception:
+        pass
+    return ""
+
+
+def _request_country(url, body):
+    """The country of a Trends call: its `geo` query param, else the geo
+    inside its `req` (explore / widgetdata) or its batchexecute f.req
+    (trending: a positional arg); "" when none or US (the default exit)."""
+    try:
+        query = parse_qs(urlsplit(url).query)
+    except Exception:
+        query = {}
+    geo = (query.get("geo") or [""])[0]
+    if not geo:
         try:
-            driver.nav(self.HOME, mode="blocked", challenge_markers=("unusual traffic",))
-        except Exception:
-            driver.close()
-            raise
-        return driver
-
-    def _drop(self):
-        if self.driver is not None:
-            try:
-                self.driver.close()
-            except Exception:
-                pass
-        self.driver = None
-
-    def _close_when_idle(self):
-        while True:
-            time.sleep(30)
-            with self.lock:
-                if self.driver is None or time.time() - self.last_used > config.GOOGLE_TRENDS_BROWSER_IDLE_SECONDS:
-                    self._drop()
-                    self.closer = None
-                    return
-
-    def fetch(self, method, url, headers, body, label):
-        from patchright_driver import _FETCH_JS, FETCH_TIMEOUT_MS
-        headers = {k: v for k, v in (headers or {}).items()
-                   if not k.startswith(("sec-", "origin", "referer", "accept-language", "upgrade-"))}
-        with self.lock:
-            if self.driver is None:
-                self.driver = self._open()
-            if self.closer is None:
-                self.closer = threading.Thread(target=self._close_when_idle, daemon=True)
-                self.closer.start()
-            self.last_used = time.time()
-            try:
-                res = self.driver.call(lambda page: page.evaluate(_FETCH_JS, {
-                    "url": url, "method": method, "headers": headers, "body": body,
-                    "referrer": self.HOME, "timeoutMs": FETCH_TIMEOUT_MS}))
-            except Exception:
-                self._drop()
-                raise
-            status = int((res or {}).get("status") or 0)
-            if status in (403, 429):
-                self._drop()   # next fallback call starts on a fresh exit
-        if not res or (not status and res.get("error")):
-            raise TrendsUpstreamError(f"browser fetch failed on {label}: {(res or {}).get('error')}")
-        return _classify(status, res.get("url") or "", res.get("body") or "", label)
+            geo = _geo_in(fastjson.loads((query.get("req") or [""])[0] or "null"))
+        except ValueError:
+            geo = ""
+    if not geo and isinstance(body, bytes):
+        body = body.decode("utf-8", "replace")
+    if not geo and isinstance(body, str):
+        geo = _batch_geo(body)
+    if not geo:
+        m = _GEO_RE.search(unquote(url)) or (_GEO_RE.search(unquote(body)) if isinstance(body, str) else None)
+        geo = m.group(1) if m else ""
+    cc = geo.split("-")[0].strip().lower()
+    return cc if len(cc) == 2 and cc != "us" else ""
 
 
-_browser = _Browser()
+def _box_fetch(method, url, headers, body, label):
+    """Replay one blocked call on the box's parked page -> text (classified)."""
+    key = _request_country(url, body)
+    try:
+        _proxy, res = _EXITS.fetch_any(SITE_KEY, key, url=url, method=method, headers=headers or {}, body=body)
+    except browser_client.BoxRefused as e:
+        _EXITS.rotate(e.proxy, key)              # only the exit the box was using
+        raise TrendsBlocked(f"{label}: refused in the box browser: {e}") from e
+    except browser_client.BoxUnavailable as e:
+        raise TrendsUpstreamError(f"{label}: browser box unavailable: {e}") from e
+    status = int(res.get("status") or 0)
+    return _classify(status, res.get("final_url") or "", res.get("body") or "", label)
 
 
 # ---- requests with the escalation ladder -----------------------------------------------------
@@ -307,6 +392,7 @@ def request(method, url, *, kind, label, headers, timeout=TIMEOUT, body=None, br
     browser replays it (when `browser`)."""
     attempts = max(1, int(config.GOOGLE_TRENDS_MAX_ATTEMPTS))
     last, blocked_only = None, True
+    _local.past_gateway = None        # a new call starts on the thread's own step again
     for attempt in range(1, attempts + 1):
         try:
             return _curl(method, url, kind, label, headers, timeout, body)
@@ -317,12 +403,12 @@ def request(method, url, *, kind, label, headers, timeout=TIMEOUT, body=None, br
             _on_blocked(kind)
         except TrendsUpstreamError as e:
             last, blocked_only = e, False
-            _drop_session(kind)
+            _retry_fresh(kind, attempt, attempts)
         if attempt < attempts:
             time.sleep(min(config.RETRY_BACKOFF * attempt * 0.5, 3))
     if browser and blocked_only and config.GOOGLE_TRENDS_BROWSER_FALLBACK:
         print(f"google-trends: every curl attempt on {label} was blocked; replaying it in a browser")
-        return _browser.fetch(method, url, headers, body, label)
+        return _box_fetch(method, url, headers, body, label)
     raise last
 
 
@@ -336,7 +422,7 @@ def strip_xssi(text):
 
 def parse_json(text, label):
     try:
-        return json.loads(strip_xssi(text))
+        return fastjson.loads(strip_xssi(text))
     except ValueError:
         dump_debug(f"badjson_{label}", text)
         raise TrendsUpstreamError(f"{label}: could not parse the JSON body")
@@ -363,6 +449,7 @@ def page(url, label):
 
     attempts = max(1, int(config.GOOGLE_TRENDS_MAX_ATTEMPTS))
     last = None
+    _local.past_gateway = None        # a new call starts on the thread's own step again
     for attempt in range(1, attempts + 1):
         try:
             return once(), holder.get("url") or url
@@ -373,7 +460,7 @@ def page(url, label):
             _on_blocked("open")
         except TrendsUpstreamError as e:
             last = e
-            _drop_session("open")
+            _retry_fresh("open", attempt, attempts)
         if attempt < attempts:
             time.sleep(min(config.RETRY_BACKOFF * attempt * 0.5, 3))
     raise last
@@ -387,13 +474,13 @@ def decode_batch(text, label="batchexecute"):
     body = strip_xssi(text)
     chunks = []
     try:
-        chunks.append(json.loads(body))
+        chunks.append(fastjson.loads(body))
     except ValueError:
         for line in body.splitlines():
             line = line.strip()
             if line.startswith("[["):
                 try:
-                    chunks.append(json.loads(line))
+                    chunks.append(fastjson.loads(line))
                 except ValueError:
                     continue
     out = {}
@@ -407,7 +494,7 @@ def decode_batch(text, label="batchexecute"):
             data = None
             if isinstance(payload, str):
                 try:
-                    data = json.loads(payload)
+                    data = fastjson.loads(payload)
                 except ValueError:
                     dump_debug(f"badjson_{label}_{rpcid}", payload)
                     code = code or "unparseable"
@@ -489,9 +576,4 @@ def dataset(name, params, build, ttl):
 
 def run_parallel(fns, workers=FANOUT_WORKERS):
     """Run zero-arg callables concurrently, results in order; exceptions propagate."""
-    if not fns:
-        return []
-    if len(fns) == 1:
-        return [fns[0]()]
-    with ThreadPoolExecutor(max_workers=min(workers, len(fns))) as pool:
-        return list(pool.map(lambda f: f(), fns))
+    return fanout.per_call_map(fns, workers)

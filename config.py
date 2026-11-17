@@ -42,6 +42,25 @@ def google_trends_explore_proxy():
     return os.environ.get("GOOGLE_TRENDS_PROXY") or None
 
 
-def google_trends_fallback_proxy():
+def google_trends_fallback_proxy(*args, **kwargs):
     """Where a refused direct call moves to: GOOGLE_TRENDS_PROXY, else nowhere."""
     return os.environ.get("GOOGLE_TRENDS_PROXY") or None
+
+
+# ---- added by the sync: defaults for a direct run ----
+INPAGE_BROWSER_SLOTS = 1
+def burst_slots(share):
+    return share
+
+
+def gateway_exit(exit=None):
+    return None
+
+
+def google_trends_exit_proxy(kind=None, step=None):
+    return None
+
+
+def google_trends_exits(kind=None):
+    return ()
+

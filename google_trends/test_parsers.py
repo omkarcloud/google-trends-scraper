@@ -9,12 +9,15 @@ import gzip
 import json
 import os
 import re
+import time
 from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 
 from google_trends import explore, fetch, reference, refs, schemas, trending, year_in_search
+from google_trends.shared import iso_from_ts
 from schema_fields import load_query
+from scraper_utils.testing import hosted_only
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
 
@@ -217,6 +220,41 @@ def test_trending():
     assert all(c["name"] for c in t["categories"])
 
 
+def test_trending_page_fallback_when_i0ofe_is_refused(monkeypatch):
+    # 2026-11-13: i0OFE answers error 7 to every caller; the page server-renders
+    # the same rows (articles null) in ds:0 and the geo name in ds:1.
+    replies = fetch.decode_batch(fixture("trending_us_24h.txt"))
+    rows = next(data for rpc, data, _err in replies.values() if rpc == "i0OFE")[1]
+    newest = max(r[3][0] for r in rows)
+    shifted = [[r[0], None, *r[2:3], [r[3][0] - newest + int(time.time())], *r[4:]] for r in rows]
+    html = ("<script>AF_initDataCallback({key: 'ds:1', hash: '1', data:[\"United States\"], sideChannel: {}});</script>"
+            "<script>AF_initDataCallback({key: 'ds:0', hash: '2', data:" + json.dumps([None, shifted])
+            + ", sideChannel: {}});</script>")
+    refused = ")]}'\n\n" + json.dumps([["wrb.fr", "i0OFE", None, None, None, [7], "1"],
+                                       ["wrb.fr", "wAgrOe", None, None, None, [7], "2"]])
+    pages = []
+
+    def page(url, label):
+        pages.append(url)
+        return html, url
+
+    monkeypatch.setattr(fetch, "request", lambda *a, **k: refused)
+    monkeypatch.setattr(fetch, "page", page)
+    out = trending.trending(geo="US", hours=24, articles=2, limit=10)
+    assert out["geo"] == {"code": "US", "name": "United States"}
+    assert out["pagination"]["total_count"] == len(rows) and len(out["trends"]) == 10
+    assert out["trends"][0]["articles"] == [] and out["trends"][0]["articles_count"] > 0
+    assert "hours=24" in pages[-1] and "geo=US" in pages[-1]
+    # 2 h: the page only shows 4 h, so the 4 h list is cut to trends started in the last 2 h
+    two = trending.trending(geo="US", hours=2, limit=100)
+    assert "hours=4" in pages[-1] and 0 < two["pagination"]["total_count"] < len(rows)
+    assert all(t["started_at"] >= iso_from_ts(int(time.time()) - 2 * 3600) for t in two["trends"])
+
+    monkeypatch.setattr(fetch, "page", lambda url, label: ("<html>no data</html>", url))
+    with pytest.raises(fetch.TrendsNotFound):
+        trending.trending(geo="ZZ")
+
+
 def test_trending_filters_and_sort():
     everything = trending.trending(geo="US", limit=100)["pagination"]["total_count"]
     sports = trending.trending(geo="US", category=17, sort="search_volume", limit=100)
@@ -378,3 +416,45 @@ def test_year_in_search_old_layout_and_countries():
     assert all(i["rank"] for l in out["lists"] for i in l["items"])
     with pytest.raises(fetch.TrendsNotFound):
         year_in_search.year_in_search(year=2025, country="ZW")
+
+
+class _FakeBox:
+    """browser_client.fetch_any stand-in: records every candidate list and
+    answers from the candidate `picks` names, raising BoxRefused on the
+    picks given as ("refuse", i)."""
+    def __init__(self, picks):
+        self.picks, self.offered, self.sessions, self.calls = list(picks), [], [], []
+
+    def __call__(self, site, candidates, **kw):
+        import browser_client
+        self.calls.append(site)
+        self.offered.append([p for p, _s in candidates])
+        self.sessions.append([s for _p, s in candidates])
+        pick = self.picks.pop(0)
+        if isinstance(pick, tuple):
+            raise browser_client.BoxRefused("refused", candidate=pick[1])
+        return pick, {"status": 200, "body": f"from-browser-{pick}", "final_url": kw.get("url")}
+
+
+@hosted_only
+def test_box_pool_bursts_per_geo_and_rotates_only_the_used_exit(monkeypatch):
+    import config
+    import browser_client
+    ports = iter(range(20001, 20100))
+    monkeypatch.setattr(config, "google_trends_fallback_proxy",
+                        lambda country=None: f"http://{country or 'us'}:{next(ports)}")
+    monkeypatch.setattr(config, "INPAGE_BROWSER_SLOTS", 2)
+    monkeypatch.setattr(config, "BROWSER_BURST_FACTOR", 4)
+    box = _FakeBox([0, 1, 0, ("refuse", 0)])
+    monkeypatch.setattr(browser_client, "fetch_any", box)
+    fetch._EXITS.reset()
+    url = "https://trends.google.com/trends/api/explore?geo=DE"
+    assert fetch._box_fetch("GET", url, {}, None, "t").endswith("-0")
+    assert fetch._box_fetch("GET", url, {}, None, "t").endswith("-1")
+    assert fetch._box_fetch("GET", url, {}, None, "t").endswith("-0")
+    first = box.offered[0]
+    assert len(first) == 8 and all(p.startswith("http://de:") for p in first) and box.offered[2] == first
+    with pytest.raises(fetch.TrendsBlocked):
+        fetch._box_fetch("GET", url, {}, None, "t")
+    after = fetch._EXITS.current("de")
+    assert after[0] != first[0] and after[1:] == first[1:]

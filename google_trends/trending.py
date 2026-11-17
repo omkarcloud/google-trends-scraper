@@ -19,13 +19,16 @@ The page filters categories, the active-only switch and the sort order
 client-side (its own SSR request always asks for category 0), so this
 module does the same over the full list.
 """
+import json
+import re
+import time
 from datetime import timedelta
 
 from google_trends import fetch
 from google_trends.reference import TRENDING_CATEGORIES
 from google_trends.refs import encode_news_tokens
 from google_trends.shared import SITE, at, clean_text, iso_from_ts, locale_tag, slice_page, to_int
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 SORTS = ("relevance", "search_volume", "growth", "recency", "title")
 STATUSES = ("all", "active", "ended")
@@ -79,13 +82,58 @@ def parse_trend(row, geo, hours):
     }
 
 
+PAGE_WINDOWS = (4, 24, 48, 168)   # the only `hours` the Trending Now page honors (others show 24)
+_PAGE_DATA_RE = re.compile(r"AF_initDataCallback\(\{key: '(ds:\d+)', hash: '[^']*', data:")
+
+
+def _page_data(html):
+    """The AF_initDataCallback blocks a server-rendered Trends page embeds -> [data, …]."""
+    out = []
+    for m in _PAGE_DATA_RE.finditer(html or ""):
+        end = html.find(", sideChannel:", m.end())
+        if end < 0:
+            continue
+        try:
+            out.append(json.loads(html[m.end():end]))
+        except ValueError:
+            continue
+    return out
+
+
+def _is_trend_list(data):
+    rows = at(data, 1)
+    return isinstance(rows, list) and (not rows or isinstance(at(rows, 0, 0), str))
+
+
+def _fetch_rows_from_page(geo, hours, hl):
+    """The Trending Now page's own server-rendered list: the same trend rows
+    as i0OFE minus the inline articles (row[1] is null), and the geo name.
+    The page shows only PAGE_WINDOWS, so the smallest window covering `hours`
+    is fetched and cut to the trends that started within `hours`."""
+    window = next((w for w in PAGE_WINDOWS if w >= hours), PAGE_WINDOWS[-1])
+    html, _ = fetch.page(f"{SITE}/trending?{urlencode({'geo': geo, 'hours': window, 'hl': hl})}", "trending page")
+    blocks = _page_data(html)
+    rows = next((at(b, 1) for b in blocks if _is_trend_list(b)), None)
+    if rows is None:
+        raise fetch.TrendsNotFound(f"Trending Now has no data for geo {geo} (see /google-trends/trending/geos)")
+    if hours < window:
+        cutoff = time.time() - hours * 3600
+        rows = [r for r in rows if (to_int(at(r, 3, 0)) or 0) >= cutoff]
+    name = next((b[0] for b in blocks if isinstance(b, list) and len(b) == 1 and isinstance(b[0], str)), None)
+    return rows, name
+
+
 def _fetch_rows(geo, hours, articles, hl):
     rows, name = fetch.batch([("i0OFE", [None, None, geo, articles, hl, hours, 1]), ("wAgrOe", [geo, hl])],
                              language=hl, label="trending")
     items = at(rows, 1)
-    if not isinstance(items, list):
-        raise fetch.TrendsNotFound(f"Trending Now has no data for geo {geo} (see /google-trends/trending/geos)")
-    return items, at(name, 0)
+    if isinstance(items, list):
+        return items, at(name, 0)
+    # 2026-11-13: i0OFE answers error 7 (permission denied) to every caller
+    # while the page still server-renders the list, so it is read from there
+    # (no inline articles then: `articles` comes back empty, articles_count stays).
+    items, page_name = _fetch_rows_from_page(geo, hours, hl)
+    return items, at(name, 0) or page_name
 
 
 def _sort_key(sort):
